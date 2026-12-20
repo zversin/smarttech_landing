@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Refresh the complete public INTANT price snapshot, or leave it untouched.
-
-Uses only Python's standard library. Network/parse failures never write partial
-prices. The caller must build, test and publish the resulting repository changes.
-"""
+"""Refresh INTANT prices atomically. Isolate item failures and retain dated estimates."""
 
 import argparse
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
+from http.client import HTTPException
 from io import BytesIO
 import json
 from pathlib import Path
@@ -35,6 +33,36 @@ REPLACEMENT_BRACKET = {
 }
 
 
+# Exact model -> (manufacturer SKU when established, path relative to catalog).
+# Explicit item sources already in the snapshot take precedence.
+CARDS = {
+    'THC-T150-P (2.8 мм)': (None,
+        'sistemy-videonablyudeniya/videokamery/hilook-thc-t150-p-2-8-mm-5-mp-exir-videokamera/'),
+    'DVR-204G-M1/T': ('300229565',
+        'sistemy-videonablyudeniya/videoregistratory/tvi-videoregistratory/hilook-dvr-204g-m1-t-4-kanalnyy-videoregistrator/'),
+    'DS20HKVS-VX1': ('345300001',
+        'sistemy-videonablyudeniya/sistemy-khraneniya-dannykh/hikvision-ds20hkvs-vx1-2tb-5400-3-5-sata-zhestkiy-disk/'),
+    'DS40HKVS-VX1': ('345300002',
+        'sistemy-videonablyudeniya/sistemy-khraneniya-dannykh/ds40hkvs-vx1-4tb-5400-3-5-sata-zhestkiy-disk/'),
+    'DS-K1T341CM': ('302919015',
+        'sistemy-kontrolya-i-upravleniya-dostupom/biometricheskie-skud/hikvision-ds-k1t341cm-terminal-dostupa-s-raspoznavaniem-lits/'),
+    'DS-KAW50-1N': ('305300637',
+        'sistemy-kontrolya-i-upravleniya-dostupom/hikvision-ds-kaw50-1n-istochnik-pitaniya-dlya-oborudovaniya-domofony-skud-okhrannye-sistemy/'),
+    'DS-KAB34X-S1': ('305701214',
+        'sistemy-kontrolya-i-upravleniya-dostupom/biometricheskie-skud/aksessuary-dlya-biometricheskikh-skud/hikvision-ds-kab34x-s1-zashchitnyy-kozyrek-dlya-terminalov-dostupa-seriy-ds-k1t341a-c-i-ds-k1t342/'),
+    'DS-3E0326P-E/M(C)': ('301802544',
+        'telekommunikatsionnoe-oborudovanie/kommutatory-i-komplektuyushchie/neupravlyaemye/hikvision-ds-3e0326p-e-m-c-poe-svitch-24-portovyy-aktsiya/'),
+    'DS-KH6110-WE1 (Black)': ('305304458',
+        'sistemy-kontrolya-i-upravleniya-dostupom/domofoniya/hikvision-ds-kh6110-we1-videodomofon-4-3-tsvetnoy-tft-ekran/'),
+    'DS-KAB6-ZU2': ('305701218',
+        'sistemy-kontrolya-i-upravleniya-dostupom/turnikety-ograzhdenie-kalitki-kartopriemniki/aksessuary-dlya-turniketov/hikvision-ds-kab6-zu2-kroshteyn-turniketa-dlya-terminalov-dostupa/'),
+    'DS-K3G411LX-R/Pg-Dm55': ('314615243',
+        None),
+    'DS-TMG320-ML/B': ('315102912',
+        'sistemy-kontrolya-i-upravleniya-dostupom/avtomatika-dlya-vorot-i-proezda/shlagbaumy/hikvision-ds-tmg320-ml-b-barrier-body-shlagbaum-avtomaticheskiy-tumba/'),
+}
+
+
 def load_snapshot(path=SNAPSHOT):
     text = path.read_text(encoding='utf-8')
     if not text.startswith('export default ') or not text.rstrip().endswith(';'):
@@ -42,15 +70,35 @@ def load_snapshot(path=SNAPSHOT):
     return json.loads(text[len('export default '):].rstrip().removesuffix(';'))
 
 
+def check_card_date(headers, now):
+    """Date and Age bound HTTP freshness, not the supplier's last price change."""
+    try:
+        issued = parsedate_to_datetime(headers.get('Date', ''))
+        age = int(headers.get('Age', '0'))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('invalid_http_date') from exc
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if (issued.tzinfo is None or issued.astimezone(now.tzinfo).date() != now.date()
+            or issued > now + timedelta(minutes=5)
+            or not 0 <= age <= (now - midnight).total_seconds()):
+        raise ValueError('stale_card')
+
+
 def download(url):
     parsed = urlsplit(url)
     if parsed.scheme != 'https' or parsed.hostname not in {'intant.kz', 'bitrix.intant.kz'}:
         raise ValueError('Supplier URL must use an official INTANT HTTPS host')
-    request = Request(url, headers={'User-Agent': 'SmartTech-public-price-check/1.0'})
-    with urlopen(request, timeout=90) as response:
+    card = parsed.hostname == 'intant.kz'
+    request = Request(url, headers={'User-Agent': 'SmartTech-public-price-check/1.0',
+                                    'Cache-Control': 'no-cache'})
+    with urlopen(request, timeout=12 if card else 90) as response:
         final = urlsplit(response.url)
         if final.scheme != 'https' or final.hostname not in {'intant.kz', 'bitrix.intant.kz'}:
             raise ValueError('Unexpected supplier redirect')
+        if card:
+            if final.hostname != 'intant.kz' or response.status != 200:
+                raise ValueError('unexpected_card_response')
+            check_card_date(response.headers, datetime.now(ZoneInfo('Asia/Almaty')))
         data = response.read(80 * 1024 * 1024 + 1)
         if len(data) > 80 * 1024 * 1024:
             raise ValueError('Supplier response exceeds expected size')
@@ -78,12 +126,27 @@ def parse_date(text):
     return date(int(match[3]), MONTHS.index(match[2]) + 1, int(match[1]))
 
 
+def matches_model(model, title):
+    pattern = r'\s*'.join(re.escape(part) for part in model.split())
+    return bool(re.search(r'(?<![\w./-])' + pattern + r'(?![\w./-])', title, re.I))
+
+
+def stock_status(value):
+    value = value.casefold().strip(' «»"')
+    if re.fullmatch(r'нет (?:в наличии|на складе)|отсутствует|под заказ|0(?:\s*шт\.?)?', value):
+        return 'out_of_stock'
+    if re.fullmatch(r'в наличии|осталось мало|мало|много|>?\s*[1-9]\d*(?:\s*шт\.?)?', value):
+        return 'in_stock'
+    return 'unknown'
+
+
 def workbook_prices(data, items, today):
     """Find the retail column, exact supplier SKUs, models, currency and date."""
     wanted = {item['supplierSku']: (key, item) for key, item in items.items() if 'supplierSku' in item}
     if len(wanted) != sum('supplierSku' in item for item in items.values()):
         raise ValueError('Duplicate supplier SKUs in configured bill of materials')
-    found, dates = {}, set()
+    found, dates, seen = {}, set(), set()
+    issues, stocks = {}, {}
     with ZipFile(BytesIO(data)) as archive:
         xml_files = [x for x in archive.infolist() if x.filename.endswith('.xml')]
         if any(x.file_size > 64 * 1024 * 1024 for x in xml_files) or sum(x.file_size for x in xml_files) > 128 * 1024 * 1024:
@@ -122,25 +185,35 @@ def workbook_prices(data, items, today):
                 sku_col = columns[normalize('Артикул')]
             except KeyError as exc:
                 raise ValueError('Retail-price or supplier-SKU column is missing') from exc
+            stock_col = next((columns[c] for c in ('наличие', 'остаток', 'доступность') if c in columns), None)
             for row in rows:
                 sku = row.get(sku_col)
                 if sku not in wanted:
                     continue
                 key, item = wanted[sku]
-                if key in found:
-                    raise ValueError(f'Duplicate supplier row for {sku}')
-                if normalize(item['model']) not in normalize(row.get('A', '')):
-                    raise ValueError(f'Supplier model changed for {sku}: {row.get("A")}')
-                found[key] = positive_price(row.get(price_col, ''))
+                if key in seen:
+                    found.pop(key, None)
+                    stocks.pop(key, None)
+                    issues[key] = 'duplicate_sku'
+                    continue
+                seen.add(key)
+                if not matches_model(item['model'], row.get('A', '')):
+                    issues[key] = 'model_mismatch'
+                    continue
+                stocks[key] = stock_status(row.get(stock_col, ''))
+                try:
+                    found[key] = positive_price(row.get(price_col, ''))
+                except ValueError:
+                    issues[key] = 'invalid_price'
     if len(dates) != 1:
         raise ValueError('Price-list dates disagree between sheets')
     price_date = dates.pop()
-    if not today - timedelta(days=3) <= price_date <= today:
-        raise ValueError(f'Price list is stale or future-dated: {price_date}')
-    missing = [key for key, _ in wanted.values() if key not in found]
-    if missing:
-        raise ValueError(f'Exact supplier SKUs missing: {", ".join(missing)}')
-    return found, price_date
+    if price_date != today:
+        raise ValueError(f'Expected today’s INTANT workbook; supplier date is {price_date}')
+    for key, _ in wanted.values():
+        if key not in seen:
+            issues[key] = 'missing_sku'
+    return found, price_date, issues, stocks
 
 
 class ProductText(HTMLParser):
@@ -148,6 +221,7 @@ class ProductText(HTMLParser):
         super().__init__()
         self.hidden = 0
         self.in_h1 = False
+        self.heading_start = None
         self.headings = []
         self.text = []
 
@@ -155,6 +229,9 @@ class ProductText(HTMLParser):
         if tag in {'script', 'style'}:
             self.hidden += 1
         if tag == 'h1':
+            if self.heading_start is not None:
+                raise ValueError('ambiguous_heading')
+            self.heading_start = len(self.text)
             self.in_h1 = True
 
     def handle_endtag(self, tag):
@@ -170,59 +247,153 @@ class ProductText(HTMLParser):
                 self.headings.append(value.strip())
 
 
-def product_price(data, model, manufacturer_sku=None):
+def product_offer(data, model, manufacturer_sku=None, *, today=None):
     parser = ProductText()
     parser.feed(data.decode('utf-8'))
-    heading = ' '.join(parser.headings)
-    if not re.search(r'(?<![\w./-])' + re.escape(model) + r'(?![\w./-])', heading, re.I):
-        raise ValueError(f'Product heading does not identify {model}')
-    text = ' '.join(parser.text)
-    # Bound extraction to the primary product, before related/recommended items.
-    product = text[text.index(parser.headings[0]):]
+    parser.close()
+    if not matches_model(model, ' '.join(parser.headings)):
+        raise ValueError('card_model_mismatch')
+    product = ' '.join(parser.text[parser.heading_start + len(parser.headings):])
+    primary = re.split(r'Подарки|С этим товаром покупают|Самые продаваемые товары|'
+                       r'Рекомендуемые товары|Похожие товары|Аналоги', product, maxsplit=1, flags=re.I)[0]
     if manufacturer_sku:
-        primary = re.split(r'Подарки|С этим товаром покупают|Самые продаваемые товары', product, maxsplit=1)[0]
-        listed_skus = re.findall(r'Артикул производителя\s*:?\s*(\d+)\b', primary, re.I)
-        if listed_skus != [manufacturer_sku]:
-            raise ValueError(f'Product card does not identify manufacturer SKU {manufacturer_sku} for {model}')
-    product = re.split(r'Рейтинг:|Описание', product, maxsplit=1)[0]
-    prices = re.findall(r'(?<![\w.,])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)\s+KZT\b', product)[:2]
-    if not prices or len({positive_price(x) for x in prices}) != 1:
-        raise ValueError(f'Missing or ambiguous primary product price for {model}')
-    return positive_price(prices[0])
+        codes = re.findall(r'Артикул производителя\s*:?\s*(\d+)(?![\w./-])', primary, re.I)
+        if codes != [manufacturer_sku]:
+            raise ValueError('manufacturer_mismatch')
+    offer = re.split(r'Рейтинг\s*:|Описание|Экономия\s*:', primary, maxsplit=1, flags=re.I)[0]
+    stock = 'unknown'
+    if len(re.findall(r'Доступность\s*:', offer, re.I)) == 1:
+        match = re.search(r'Доступность\s*:\s*[«"]?\s*(нет в наличии|нет на складе|под заказ|'
+                          r'в наличии|осталось мало|>?\s*\d+\s*шт)\b', offer, re.I)
+        if match:
+            stock = stock_status(match[1])
+    validity = re.search(r'цен[аы]\s+(?:действительн[аы]|актуальн[аы])\s+до\s+(\S+)', offer, re.I)
+    if validity:
+        until = datetime.strptime(validity[1].rstrip('.'), '%d.%m.%Y').date()
+        if today is None or until < today:
+            raise ValueError('expired_price')
+    offer = ' '.join(offer.split())
+    values = re.findall(r'(?<![\w.,+−-])(?<![\d+−-] )(\d{1,3}(?:\s\d{3})+|\d+)\s+KZT\b', offer, re.I)
+    if (not values or len(values) != len(re.findall(r'\bKZT\b', offer, re.I))
+            or re.search(r'по запросу|цена от\b|снят с производства|\b(?:USD|RUB|EUR)\b', offer, re.I)):
+        return None, stock
+    try:
+        prices = {positive_price(value) for value in values}
+    except ValueError:
+        return None, stock
+    return (prices.pop() if len(prices) == 1 else None), stock
+
+
+def card_info(item):
+    code, path = CARDS.get(item['model'], (None, None))
+    url = item.get('source') or ('https://intant.kz/catalog/' + path if path else None)
+    return url, item.get('manufacturerSku', code)
+
+
+def resolve(item, price, issue, stock, fetch, today):
+    """Prefer today's workbook. Never resolve a conflicting identity by guessing."""
+    if issue in {'duplicate_sku', 'model_mismatch'}:
+        return None, None, 'unknown', issue
+    if stock == 'out_of_stock':
+        return None, None, stock, 'out_of_stock'
+    if price is not None and stock == 'in_stock':
+        return price, 'xlsx', stock, None
+
+    url, code = card_info(item)
+    card_price, card_stock, problem = None, 'unknown', 'no_card'
+    if url:
+        if urlsplit(url).netloc != 'intant.kz' or urlsplit(url).scheme != 'https':
+            return None, None, 'unknown', 'invalid_card_url'
+        try:
+            card_price, card_stock = product_offer(fetch(url), item['model'], code, today=today)
+            problem = 'ambiguous_or_missing_price' if card_price is None else 'stock_unknown'
+        except (OSError, HTTPException):
+            problem = 'card_unavailable'
+        except ValueError as exc:
+            problem = str(exc) if re.fullmatch('[a-z_]+', str(exc)) else 'invalid_card'
+    if card_stock == 'out_of_stock':
+        return None, None, card_stock, 'out_of_stock'
+    if price is not None:
+        # A missing availability signal must never imply stock.
+        return price, 'xlsx', card_stock, None if card_stock == 'in_stock' else problem
+    if card_stock == 'in_stock' and card_price is not None:
+        return card_price, url, card_stock, None
+    return None, None, card_stock, problem
 
 
 def refresh(snapshot_path=SNAPSHOT, *, force=False, workbook=None, fetch=download, now=None):
     state = load_snapshot(snapshot_path)
     now = now or datetime.now(ZoneInfo('Asia/Almaty'))
-    previous_bracket = state['items']['bracket3']
-    replace_bracket = previous_bracket['model'] == 'DS-KAB6-ZU3'
-    if replace_bracket:
-        state['items']['bracket3'] = REPLACEMENT_BRACKET.copy()
+    items = state['items']
+    targets = dict(items)
+    if items.get('bracket3', {}).get('model') == 'DS-KAB6-ZU3':
+        targets['bracket3'] = REPLACEMENT_BRACKET.copy()
     data = workbook if workbook is not None else fetch(state['source'])
-    prices, price_date = workbook_prices(data, state['items'], now.date())
-    if price_date != now.date():
-        raise ValueError(f'Waiting for today’s INTANT workbook; supplier date is {price_date}')
-    for key, item in state['items'].items():
-        if 'supplierSku' not in item:
-            prices[key] = product_price(fetch(item['source']), item['model'], item.get('manufacturerSku'))
-    changes = []
-    for key, price in prices.items():
-        old = state['items'][key]['price']
-        if key == 'bracket3' and replace_bracket:
-            changes.append(f'{previous_bracket["model"]} → {REPLACEMENT_BRACKET["model"]}: {price:,} ₸')
-        elif old != price:
-            changes.append(f'{state["items"][key]["model"]}: {old:,} → {price:,} ₸')
-    if changes or force:
-        state['checkedAt'] = now.isoformat()
-        state['priceListDate'] = price_date.isoformat()
-        state['sourceSha256'] = hashlib.sha256(data).hexdigest()
-        for key, price in prices.items():
-            state['items'][key]['price'] = price
-        # Only write after every price source has been checked successfully.
+    prices, price_date, issues, stocks = workbook_prices(data, targets, now.date())
+    changes, pending = [], []
+    verified = 0
+    dirty = False
+    for key, target in targets.items():
+        old = items[key]
+        price, source, stock, reason = resolve(
+            target, prices.get(key), issues.get(key), stocks.get(key, 'unknown'), fetch, now.date())
+        if price is None:
+            # Never transfer a previous price or its verification date to a new model.
+            item = old.copy()
+            item.setdefault('lastVerifiedAt', state['checkedAt'])
+            item.setdefault('priceSource', old.get('source') or 'xlsx')
+            if target['model'] != old['model']:
+                reason = f'{target["model"]}: {reason}'
+                stock = 'unknown'
+            item['priceStatus'] = 'unverified'
+        else:
+            item = target.copy()
+            item.update(price=price, priceSource=source, priceStatus='verified')
+            verified += 1
+            if old['price'] != price or old['model'] != item['model']:
+                changes.append(f'{old["model"]} ({old["price"]:,} ₸) → {item["model"]} ({price:,} ₸)')
+        item['availability'] = stock
+        item.pop('reason', None)
+        if reason:
+            pending.append(key)
+            item['reason'] = reason
+        if item != old:
+            dirty = True
+        if price is not None:
+            item['lastVerifiedAt'] = now.isoformat()
+        items[key] = item
+
+    if not verified:
+        raise ValueError('No prices verified, refusing to redate the snapshot')
+    if dirty or force:
+        state.update(checkedAt=now.isoformat(), priceListDate=price_date.isoformat(),
+                     sourceSha256=hashlib.sha256(data).hexdigest(),
+                     status='partial' if pending else 'complete', unconfirmedItems=pending)
         temporary = snapshot_path.with_suffix('.tmp')
-        temporary.write_text('export default ' + json.dumps(state, ensure_ascii=False, indent=2) + ';\n', encoding='utf-8')
-        temporary.replace(snapshot_path)
-    return changes, len(prices), price_date
+        try:
+            temporary.write_text('export default ' + json.dumps(state, ensure_ascii=False, indent=2) + ';\n', encoding='utf-8')
+            temporary.replace(snapshot_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return changes, verified, price_date
+
+
+def report(state, changes, count, price_date):
+    lines = [f'INTANT, прайс от {price_date}. Подтверждены цены {count} из {len(state["items"])} позиций.']
+    for key, item in state['items'].items():
+        if item['priceStatus'] == 'unverified':
+            message = f'Цена не подтверждена. Сохранено {item["price"]:,} ₸ от {item["lastVerifiedAt"][:10]}'
+        elif item['availability'] == 'unknown':
+            message = 'Цена из прайса, наличие не подтверждено'
+        elif item['priceSource'] != 'xlsx':
+            lines.append(f'- {key} ({item["model"]}) — проверено по карточке INTANT.')
+            continue
+        else:
+            continue
+        reason = item['reason'].replace('out_of_stock', 'нет в наличии').replace('stock_unknown', 'наличие неизвестно')
+        lines.append(f'- {key} ({item["model"]}) — {message} ({reason}).')
+    lines.extend(changes or ['Суммы не изменились.'])
+    return '\n'.join(lines) + '\n'
 
 
 def main():
@@ -232,9 +403,8 @@ def main():
     parser.add_argument('--summary', type=Path, help='Write an execution summary, outside the published checkout')
     args = parser.parse_args()
     changes, count, price_date = refresh(force=args.force, workbook=args.xlsx.read_bytes() if args.xlsx else None)
-    summary = f'INTANT: проверено {count} точных позиций; прайс {price_date}.\n'
-    summary += '\n'.join(changes) if changes else 'Цены не изменились.\n'
-    print(summary)
+    summary = report(load_snapshot(), changes, count, price_date)
+    print(summary, end='')
     if args.summary:
         args.summary.write_text(summary, encoding='utf-8')
 
