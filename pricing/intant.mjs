@@ -1,8 +1,8 @@
 export default {
-  "checkedAt": "2026-12-22T15:58:51.780698+05:00",
-  "priceListDate": "2026-12-22",
+  "checkedAt": "2026-12-23T16:09:17.800812+05:00",
+  "priceListDate": "2026-12-23",
   "source": "https://bitrix.intant.kz/api/import/files/%D0%9F%D1%80%D0%B0%D0%B9%D1%81-%D0%BB%D0%B8%D1%81%D1%82%20INTANT.xlsx",
-  "sourceSha256": "18eeb4f65812509f54a1b5abc727f785ed487ef078543cdcddaa02b905ea5453",
+  "sourceSha256": "1d04654f34fc7912b44651aa8eb6cf7ac48b5bc2fba10ad7a120284bb60ce174",
   "items": {
     "camera": {
       "model": "THC-T150-P (2.8 мм)",
@@ -11,7 +11,7 @@ export default {
       "priceSource": "xlsx",
       "priceStatus": "verified",
       "availability": "in_stock",
-      "lastVerifiedAt": "2026-12-22T15:58:51.780698+05:00"
+      "lastVerifiedAt": "2026-12-23T16:09:17.800812+05:00"
     },
     "recorder": {
       "model": "DVR-204G-M1/T",
@@ -20,7 +20,7 @@ export default {
       "priceSource": "xlsx",
       "priceStatus": "verified",
       "availability": "in_stock",
-      "lastVerifiedAt": "2026-12-22T15:58:51.780698+05:00"
+      "lastVerifiedAt": "2026-12-23T16:09:17.800812+05:00"
     },
     "disk2": {
       "model": "DS20HKVS-VX1",
@@ -29,7 +29,7 @@ export default {
       "priceSource": "xlsx",
       "priceStatus": "verified",
       "availability": "in_stock",
-      "lastVerifiedAt": "2026-12-22T15:58:51.780698+05:00"
+      "lastVerifiedAt": "2026-12-23T16:09:17.800812+05:00"
     },
     "disk4": {
       "model": "DS40HKVS-VX1",
@@ -38,7 +38,7 @@ export default {
       "priceSource": "xlsx",
       "priceStatus": "verified",
       "availability": "in_stock",
-      "lastVerifiedAt": "2026-12-22T15:58:51.780698+05:00"
+      "lastVerifiedAt": "2026-12-23T16:09:17.800812+05:00"
     },
     "terminal341": {
       "model": "DS-K1T341CM",
@@ -47,7 +47,7 @@ export default {
       "priceSource": "xlsx",
       "priceStatus": "verified",
       "availability": "in_stock",
-      "lastVerifiedAt": "2026-12-22T15:58:51.780698+05:00"
+      "lastVerifiedAt": "2026-12-23T16:09:17.800812+05:00"
     },
     "power": {
       "model": "DS-KAW50-1N",
@@ -66,7 +66,7 @@ export default {
       "priceSource": "xlsx",
       "priceStatus": "verified",
       "availability": "in_stock",
-      "lastVerifiedAt": "2026-12-22T15:58:51.780698+05:00"
+      "lastVerifiedAt": "2026-12-23T16:09:17.800812+05:00"
     },
     "switch": {
       "model": "DS-3E0326P-E/M(C)",
@@ -85,7 +85,7 @@ export default {
       "priceSource": "xlsx",
       "priceStatus": "verified",
       "availability": "in_stock",
-      "lastVerifiedAt": "2026-12-22T15:58:51.780698+05:00"
+      "lastVerifiedAt": "2026-12-23T16:09:17.800812+05:00"
     },
     "bracket2": {
       "model": "DS-KAB6-ZU2",
@@ -94,7 +94,7 @@ export default {
       "priceSource": "xlsx",
       "priceStatus": "verified",
       "availability": "in_stock",
-      "lastVerifiedAt": "2026-12-22T15:58:51.780698+05:00"
+      "lastVerifiedAt": "2026-12-23T16:09:17.800812+05:00"
     },
     "bracket3": {
       "model": "DS-KAB6-ZU3",
